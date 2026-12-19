@@ -207,6 +207,31 @@ resource "dokploy_compose" "with_env" {
 }
 ```
 
+### Variables Written Outside Terraform
+
+Dokploy keeps a compose's environment as a single string, so by default every apply that changes the compose sends the configured `env` and drops any variable written by something else. List those variables in `env_unmanaged_keys`: on update the provider reads their current values from Dokploy and keeps them.
+
+A common case is pinning the image to the commit being deployed. The compose file references `image: registry.example.com/app:${IMAGE_TAG:?}` and CI writes `IMAGE_TAG` through the Dokploy API before each deployment, while Terraform keeps owning every other variable.
+
+```terraform
+resource "dokploy_compose" "app" {
+  name           = "app"
+  environment_id = dokploy_environment.production.id
+  source_type    = "github"
+  # ...
+
+  env = <<-EOT
+    NODE_ENV=production
+    API_URL=https://api.example.com
+  EOT
+
+  # Written by CI before each deployment.
+  env_unmanaged_keys = ["IMAGE_TAG"]
+}
+```
+
+The listed keys must not appear in `env`, and they are not set when the compose is created: write them before the first deployment that needs them. Lines are read as `KEY=VALUE` (an optional `export ` prefix is accepted); values spanning several lines are not supported for these keys.
+
 ### Compose on Specific Server
 
 Deploy to a specific server in your cluster.

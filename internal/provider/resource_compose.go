@@ -21,6 +21,7 @@ import (
 
 var _ resource.Resource = &ComposeResource{}
 var _ resource.ResourceWithImportState = &ComposeResource{}
+var _ resource.ResourceWithValidateConfig = &ComposeResource{}
 
 func NewComposeResource() resource.Resource {
 	return &ComposeResource{}
@@ -85,7 +86,8 @@ type ComposeResourceModel struct {
 	GiteaBuildPath  types.String `tfsdk:"gitea_build_path"`
 
 	// Environment
-	Env types.String `tfsdk:"env"`
+	Env              types.String `tfsdk:"env"`
+	EnvUnmanagedKeys types.List   `tfsdk:"env_unmanaged_keys"`
 
 	// Runtime configuration
 	AutoDeploy types.Bool `tfsdk:"auto_deploy"`
@@ -343,6 +345,15 @@ func (r *ComposeResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
+			},
+			"env_unmanaged_keys": schema.ListAttribute{
+				Optional:    true,
+				ElementType: types.StringType,
+				Description: "Environment variable names owned outside Terraform, for example IMAGE_TAG " +
+					"written by CI before each deployment. On update the provider keeps their current " +
+					"values in Dokploy instead of dropping them, and on import it leaves them out of `env`. " +
+					"These keys must not appear in `env`. They are not set on create: whoever owns them " +
+					"must write them before the first deployment that needs them.",
 			},
 
 			// Runtime configuration
@@ -746,6 +757,25 @@ func (r *ComposeResource) Update(ctx context.Context, req resource.UpdateRequest
 		comp.GiteaBranch = plan.GiteaBranch.ValueString()
 	}
 
+	unmanagedKeys := listToStrings(ctx, plan.EnvUnmanagedKeys, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if len(unmanagedKeys) > 0 {
+		// compose.update replaces the whole env: read the values of the keys Terraform does not
+		// own and send them back. If they cannot be read, stop rather than drop them.
+		current, err := r.client.GetCompose(plan.ID.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Error reading compose env before update",
+				"env_unmanaged_keys is set, so the current values of those keys must be read from "+
+					"Dokploy before updating, or they would be lost: "+err.Error(),
+			)
+			return
+		}
+		comp.Env = mergeUnmanagedEnv(comp.Env, current.Env, unmanagedKeys)
+	}
+
 	updatedComp, err := r.client.UpdateCompose(comp)
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating compose", err.Error())
@@ -802,6 +832,50 @@ func inferComposeSourceType(plan *ComposeResourceModel) types.String {
 		return types.StringValue("gitea")
 	}
 	return types.StringValue("github")
+}
+
+// ValidateConfig rejects an env that defines a key listed in env_unmanaged_keys: Terraform would
+// set it and the owner would overwrite it, and the two would fight on every apply.
+func (r *ComposeResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config ComposeResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if config.Env.IsNull() || config.Env.IsUnknown() || config.EnvUnmanagedKeys.IsUnknown() {
+		return
+	}
+	keys := listToStrings(ctx, config.EnvUnmanagedKeys, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, key := range keys {
+		if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "= \t\n") {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("env_unmanaged_keys"),
+				"Invalid environment variable name",
+				fmt.Sprintf("%q is not a valid environment variable name.", key),
+			)
+		}
+	}
+	if conflicts := envKeysPresent(config.Env.ValueString(), keys); len(conflicts) > 0 {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("env"),
+			"env defines keys listed in env_unmanaged_keys",
+			fmt.Sprintf("Remove %s from env: keys in env_unmanaged_keys are written outside Terraform.",
+				strings.Join(conflicts, ", ")),
+		)
+	}
+}
+
+// listToStrings converts an optional list of strings; null and unknown give nil.
+func listToStrings(ctx context.Context, list types.List, diags *diag.Diagnostics) []string {
+	if list.IsNull() || list.IsUnknown() {
+		return nil
+	}
+	var out []string
+	diags.Append(list.ElementsAs(ctx, &out, false)...)
+	return out
 }
 
 func readComposeIntoState(ctx context.Context, state *ComposeResourceModel, comp *client.Compose, diags *diag.Diagnostics) {
@@ -940,7 +1014,8 @@ func readComposeIntoState(ctx context.Context, state *ComposeResourceModel, comp
 	// which would cause a perpetual diff. We keep the planned/config
 	// value in state instead (env is marked as sensitive).
 	if state.Env.IsUnknown() && comp.Env != "" {
-		state.Env = types.StringValue(comp.Env)
+		unmanagedKeys := listToStrings(ctx, state.EnvUnmanagedKeys, diags)
+		state.Env = types.StringValue(stripEnvKeys(comp.Env, unmanagedKeys))
 	}
 
 	// Runtime
